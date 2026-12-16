@@ -129,7 +129,7 @@ class ReportController {
 
   async getSalesProfit(req, res, next) {
     try {
-      const { startDate, endDate, category, paymentStatus, paymentMethod, search } = req.query;
+      const { startDate, endDate, category, paymentStatus, paymentMethod, search, reportType } = req.query;
       const branchId = req.user.role === 'admin' ? req.query.branchId : req.user.branchId;
 
       const result = await ReportService.getSalesProfitReport({
@@ -139,7 +139,8 @@ class ReportController {
         category,
         paymentStatus,
         paymentMethod,
-        search
+        search,
+        reportType: reportType === 'collection' ? 'collection' : 'sales'
       });
 
       return sendResponse(res, 200, true, 'Sales profit report generated successfully', result);

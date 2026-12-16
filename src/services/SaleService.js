@@ -102,6 +102,7 @@ class SaleService {
       customerId: customerId || null,
       prescriptionId: prescriptionId || null,
       staffId: staff.id,
+      staffName: staff.name || 'Staff',
       invoiceNumber,
       totalAmount: subtotal,
       taxAmount: 0,
@@ -193,7 +194,11 @@ class SaleService {
       balanceAmount: newBalance,
       paymentStatus: newStatus,
       paymentMethod: paymentMethod || sale.payment_method || 'cash',
-      notes: updatedNotes
+      notes: updatedNotes,
+      paymentAmount: actualPayAmount,
+      branchId: sale.branch_id,
+      staff,
+      paymentNotes: notes || null
     });
 
     return this.getSaleById(saleId);

@@ -215,9 +215,135 @@ class ReportService {
   }
 
   /**
-   * Sales Profit Report with calculated financial KPIs, invoice breakdown & daily trends
+   * Sales Profit Report with calculated financial KPIs, breakdown & daily trends
+   * Supports reportType: 'sales' (invoice sales basis) | 'collection' (payment collection basis with proportional cost & profit)
    */
   async getSalesProfitReport(filters) {
+    const reportType = filters?.reportType === 'collection' ? 'collection' : 'sales';
+
+    if (reportType === 'collection') {
+      const [collectionRecords, dailyTrends, itemRecords] = await Promise.all([
+        ReportRepository.getCollectionProfitReport(filters),
+        ReportRepository.getCollectionProfitDailyTrend(filters),
+        ReportRepository.getCollectionItemWiseProfitReport(filters)
+      ]);
+
+      const totalTransactions = collectionRecords.length;
+      const uniqueSalesMap = new Map();
+      for (const row of collectionRecords) {
+        if (!uniqueSalesMap.has(row.sale_id)) {
+          uniqueSalesMap.set(row.sale_id, {
+            units: parseInt(row.total_units || 0),
+            netAmount: parseFloat(row.invoice_net_amount || 0)
+          });
+        }
+      }
+      const totalInvoices = uniqueSalesMap.size;
+      const totalUnitsSold = Array.from(uniqueSalesMap.values()).reduce((sum, v) => sum + v.units, 0);
+      const totalInvoiceAmount = Array.from(uniqueSalesMap.values()).reduce((sum, v) => sum + v.netAmount, 0);
+
+      const totalSalesAmount = collectionRecords.reduce((sum, row) => sum + parseFloat(row.collected_amount || 0), 0);
+      const totalCostAmount = collectionRecords.reduce((sum, row) => sum + parseFloat(row.total_cost || 0), 0);
+      const totalGrossProfit = totalSalesAmount - totalCostAmount;
+      const overallMargin = totalSalesAmount > 0 ? (totalGrossProfit / totalSalesAmount) * 100 : 0;
+      const avgProfitPerInvoice = totalTransactions > 0 ? totalGrossProfit / totalTransactions : 0;
+      const avgSalesPerInvoice = totalTransactions > 0 ? totalSalesAmount / totalTransactions : 0;
+
+      const parsedRecords = collectionRecords.map(r => {
+        let rawItems = [];
+        if (r.items_json) {
+          try {
+            rawItems = typeof r.items_json === 'string' ? JSON.parse(r.items_json) : r.items_json;
+          } catch {
+            rawItems = [];
+          }
+        }
+        const ratio = parseFloat(r.collection_ratio || 0);
+        const scaledItems = (Array.isArray(rawItems) ? rawItems : []).map(item => {
+          const fullLineTotal = parseFloat(item.line_total || 0);
+          const fullItemCost = parseFloat(item.item_cost || 0);
+          const realizedLineTotal = Math.round(fullLineTotal * ratio * 100) / 100;
+          const realizedItemCost = Math.round(fullItemCost * ratio * 100) / 100;
+          const realizedItemProfit = Math.round((realizedLineTotal - realizedItemCost) * 100) / 100;
+          return {
+            ...item,
+            full_line_total: fullLineTotal,
+            full_item_cost: fullItemCost,
+            line_total: realizedLineTotal,
+            item_cost: realizedItemCost,
+            item_profit: realizedItemProfit,
+            margin_percentage: realizedLineTotal > 0 ? Math.round((realizedItemProfit / realizedLineTotal) * 10000) / 100 : 0
+          };
+        });
+
+        return {
+          ...r,
+          payment_id: r.payment_id,
+          payment_date: r.payment_date,
+          payment_type: r.payment_type,
+          payment_notes: r.payment_notes,
+          invoice_net_amount: parseFloat(r.invoice_net_amount || 0),
+          invoice_total_cost: parseFloat(r.invoice_total_cost || 0),
+          collected_amount: parseFloat(r.collected_amount || 0),
+          sales_amount: parseFloat(r.collected_amount || 0),
+          collection_ratio: ratio,
+          collection_percentage: Math.round(ratio * 1000) / 10,
+          gross_amount: parseFloat(r.gross_amount || 0),
+          discount_amount: parseFloat(r.discount_amount || 0),
+          prescription_charges: parseFloat(r.prescription_charges || 0),
+          paid_amount: parseFloat(r.paid_amount || 0),
+          balance_amount: parseFloat(r.balance_amount || 0),
+          total_units: parseInt(r.total_units || 0),
+          total_items: parseInt(r.total_items || 0),
+          total_cost: parseFloat(r.total_cost || 0),
+          gross_profit: parseFloat(r.gross_profit || 0),
+          profit_margin_percentage: parseFloat(r.profit_margin_percentage || 0),
+          items: scaledItems
+        };
+      });
+
+      return {
+        reportType: 'collection',
+        summary: {
+          reportType: 'collection',
+          totalTransactions,
+          totalInvoices,
+          totalUnitsSold,
+          totalInvoiceAmount,
+          totalCollectedAmount: totalSalesAmount,
+          totalSalesAmount,
+          totalCostAmount,
+          totalGrossProfit,
+          overallMargin,
+          avgProfitPerInvoice,
+          avgSalesPerInvoice
+        },
+        records: parsedRecords,
+        dailyTrends: dailyTrends.map(t => ({
+          date: t.date,
+          invoices_count: parseInt(t.invoices_count || 0),
+          total_sales: parseFloat(t.total_sales || 0),
+          total_cost: parseFloat(t.total_cost || 0),
+          gross_profit: parseFloat(t.gross_profit || 0),
+          profit_margin: parseFloat(t.profit_margin || 0)
+        })),
+        itemRecords: itemRecords.map(item => ({
+          ...item,
+          cost_price: parseFloat(item.cost_price || 0),
+          quantity_sold: parseInt(item.quantity_sold || 0),
+          realized_units: parseFloat(item.realized_units || 0),
+          avg_unit_price: parseFloat(item.avg_unit_price || 0),
+          total_discount: parseFloat(item.total_discount || 0),
+          total_revenue: parseFloat(item.total_revenue || 0),
+          total_cost: parseFloat(item.total_cost || 0),
+          gross_profit: parseFloat(item.gross_profit || 0),
+          margin_percentage: parseFloat(item.total_revenue) > 0 
+            ? (parseFloat(item.gross_profit) / parseFloat(item.total_revenue)) * 100 
+            : 0
+        }))
+      };
+    }
+
     const [invoiceRecords, dailyTrends, itemRecords] = await Promise.all([
       ReportRepository.getSalesProfitReport(filters),
       ReportRepository.getSalesProfitDailyTrend(filters),
@@ -260,7 +386,10 @@ class ReportService {
     });
 
     return {
+      reportType: 'sales',
       summary: {
+        reportType: 'sales',
+        totalTransactions: totalInvoices,
         totalInvoices,
         totalUnitsSold,
         totalSalesAmount,

@@ -2,7 +2,28 @@ const db = require('../config/database');
 
 class SaleRepository {
   constructor() {
-    this.initSchema();
+    this.schemaReadyPromise = this.initSchema();
+  }
+
+  ensureSchemaReady() {
+    return this.schemaReadyPromise;
+  }
+
+  parseLocalePaymentDate(str) {
+    if (!str) return null;
+    const m = str.trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{4}),?\s+(\d{1,2}):(\d{2}):(\d{2})\s*(am|pm)?$/i);
+    if (!m) return null;
+    const day = parseInt(m[1], 10);
+    const month = parseInt(m[2], 10);
+    const year = parseInt(m[3], 10);
+    let hour = parseInt(m[4], 10);
+    const min = parseInt(m[5], 10);
+    const sec = parseInt(m[6], 10);
+    const ampm = m[7] ? m[7].toLowerCase() : null;
+    if (ampm === 'pm' && hour < 12) hour += 12;
+    if (ampm === 'am' && hour === 12) hour = 0;
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${year}-${pad(month)}-${pad(day)} ${pad(hour)}:${pad(min)}:${pad(sec)}`;
   }
 
   async initSchema() {
@@ -32,8 +53,137 @@ class SaleRepository {
       if (!siColNames.includes('discount_amount')) {
         await db.query("ALTER TABLE sale_items ADD COLUMN discount_amount DECIMAL(12,2) DEFAULT 0.00 AFTER discount_percentage");
       }
+
+      // Create sale_payments table if it doesn't exist
+      await db.query(`
+        CREATE TABLE IF NOT EXISTS sale_payments (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          sale_id INT NOT NULL,
+          branch_id INT NOT NULL,
+          amount DECIMAL(12,2) NOT NULL,
+          payment_method VARCHAR(50) NOT NULL DEFAULT 'cash',
+          payment_type VARCHAR(50) NOT NULL DEFAULT 'full',
+          payment_date DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          collected_by INT NULL,
+          collected_by_name VARCHAR(255) NULL,
+          notes TEXT NULL,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          INDEX idx_sale_payments_sale_id (sale_id),
+          INDEX idx_sale_payments_branch_id (branch_id),
+          INDEX idx_sale_payments_payment_date (payment_date),
+          CONSTRAINT fk_sale_payments_sale FOREIGN KEY (sale_id) REFERENCES sales (id) ON DELETE CASCADE,
+          CONSTRAINT fk_sale_payments_branch FOREIGN KEY (branch_id) REFERENCES branches (id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+      `);
+
+      // One-time backfill of historical payments from existing sales & collection logs
+      const [countRows] = await db.query("SELECT COUNT(*) as cnt FROM sale_payments");
+      if (countRows[0].cnt === 0) {
+        await this.backfillSalePayments();
+      }
     } catch (err) {
       console.error('Error verifying sales table schema:', err.message);
+    }
+  }
+
+  async backfillSalePayments() {
+    const conn = await db.getConnection();
+    try {
+      await conn.beginTransaction();
+
+      // Re-check inside transaction to avoid concurrent double-backfill
+      const [checkRows] = await conn.query("SELECT COUNT(*) as cnt FROM sale_payments");
+      if (checkRows[0].cnt > 0) {
+        await conn.rollback();
+        return;
+      }
+
+      const [salesRows] = await conn.query(`
+        SELECT s.id, s.branch_id, s.net_amount, s.advance_amount, s.balance_amount,
+               s.payment_method, s.staff_id, s.sale_date, s.updated_at, s.notes,
+               u.name as staff_name
+        FROM sales s
+        LEFT JOIN users u ON s.staff_id = u.id
+        WHERE COALESCE(s.advance_amount, 0) > 0
+        ORDER BY s.id ASC
+      `);
+
+      const values = [];
+      const collectRegex = /\[([^\]]+)\]\s*Collected\s+LKR\s+([\d.]+)\s+via\s+([A-Z0-9_/\s-]+?)\s+by\s+([^\n]+)/gi;
+
+      for (const s of salesRows) {
+        const advTotal = parseFloat(s.advance_amount || 0);
+        const balRemaining = parseFloat(s.balance_amount || 0);
+        const notes = s.notes || '';
+        const collections = [];
+
+        collectRegex.lastIndex = 0;
+        let match;
+        while ((match = collectRegex.exec(notes)) !== null) {
+          const parsedDate = this.parseLocalePaymentDate(match[1]) || s.updated_at || s.sale_date;
+          const amt = parseFloat(match[2]);
+          const method = match[3].trim().toLowerCase() || 'cash';
+          const staffAndNote = match[4].trim();
+          let staffName = staffAndNote;
+          let payNote = null;
+          const dashIdx = staffAndNote.indexOf(' - ');
+          if (dashIdx !== -1) {
+            staffName = staffAndNote.slice(0, dashIdx).trim();
+            payNote = staffAndNote.slice(dashIdx + 3).trim();
+          }
+          if (amt > 0) {
+            collections.push({ date: parsedDate, amount: amt, method, staffName, note: payNote });
+          }
+        }
+
+        const collectedSum = collections.reduce((acc, c) => acc + c.amount, 0);
+        const initialAdv = Math.round((advTotal - collectedSum) * 100) / 100;
+
+        if (initialAdv > 0.005) {
+          const initialType = (collections.length > 0 || balRemaining > 0.005) ? 'advance' : 'full';
+          values.push([
+            s.id,
+            s.branch_id,
+            initialAdv,
+            (s.payment_method || 'cash').toLowerCase(),
+            initialType,
+            s.sale_date,
+            s.staff_id || null,
+            s.staff_name || 'Staff',
+            initialType === 'full' ? 'Full payment at checkout' : 'Initial advance at checkout'
+          ]);
+        }
+
+        for (const c of collections) {
+          values.push([
+            s.id,
+            s.branch_id,
+            c.amount,
+            c.method,
+            'collection',
+            c.date,
+            null,
+            c.staffName || s.staff_name || 'Staff',
+            c.note || 'Balance payment collected'
+          ]);
+        }
+      }
+
+      if (values.length > 0) {
+        await conn.query(
+          `INSERT INTO sale_payments (sale_id, branch_id, amount, payment_method, payment_type, payment_date, collected_by, collected_by_name, notes)
+           VALUES ?`,
+          [values]
+        );
+      }
+
+      await conn.commit();
+      console.log(`Backfilled ${values.length} payment records into sale_payments.`);
+    } catch (err) {
+      await conn.rollback();
+      console.error('Error backfilling sale_payments:', err.message);
+    } finally {
+      conn.release();
     }
   }
 
@@ -73,7 +223,7 @@ class SaleRepository {
       await conn.beginTransaction();
 
       const {
-        branchId, customerId, prescriptionId, staffId, invoiceNumber,
+        branchId, customerId, prescriptionId, staffId, staffName, invoiceNumber,
         totalAmount, taxAmount, discountAmount, netAmount,
         prescriptionCharges, advanceAmount, balanceAmount,
         paymentMethod, paymentStatus, status, notes
@@ -92,6 +242,26 @@ class SaleRepository {
         ]
       );
       const saleId = result.insertId;
+
+      // 1b. Record initial payment in sale_payments if any amount was paid at checkout
+      const initialPaid = parseFloat(advanceAmount || 0);
+      if (initialPaid > 0) {
+        const paymentType = parseFloat(balanceAmount || 0) > 0 ? 'advance' : 'full';
+        await conn.query(
+          `INSERT INTO sale_payments (sale_id, branch_id, amount, payment_method, payment_type, payment_date, collected_by, collected_by_name, notes)
+           VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?)`,
+          [
+            saleId,
+            branchId,
+            initialPaid,
+            (paymentMethod || 'cash').toLowerCase(),
+            paymentType,
+            staffId || null,
+            staffName || 'Staff',
+            paymentType === 'full' ? 'Full payment at checkout' : 'Initial advance at checkout'
+          ]
+        );
+      }
 
       // 2. Insert items and decrement stock
       for (const item of items) {
@@ -246,14 +416,49 @@ class SaleRepository {
     return rows[0].count;
   }
 
-  async updatePayment(id, { advanceAmount, balanceAmount, paymentStatus, paymentMethod, notes }) {
-    await db.query(
-      `UPDATE sales 
-       SET advance_amount = ?, balance_amount = ?, payment_status = ?, payment_method = ?, notes = ?
-       WHERE id = ?`,
-      [advanceAmount, balanceAmount, paymentStatus, paymentMethod, notes, id]
-    );
-    return this.findById(id);
+  async updatePayment(id, { advanceAmount, balanceAmount, paymentStatus, paymentMethod, notes, paymentAmount, branchId, staff, paymentNotes }) {
+    const conn = await db.getConnection();
+    try {
+      await conn.beginTransaction();
+
+      await conn.query(
+        `UPDATE sales 
+         SET advance_amount = ?, balance_amount = ?, payment_status = ?, payment_method = ?, notes = ?
+         WHERE id = ?`,
+        [advanceAmount, balanceAmount, paymentStatus, paymentMethod, notes, id]
+      );
+
+      if (paymentAmount && parseFloat(paymentAmount) > 0) {
+        let resolvedBranchId = branchId;
+        if (!resolvedBranchId) {
+          const [saleRows] = await conn.query('SELECT branch_id FROM sales WHERE id = ?', [id]);
+          resolvedBranchId = saleRows[0]?.branch_id;
+        }
+        if (resolvedBranchId) {
+          await conn.query(
+            `INSERT INTO sale_payments (sale_id, branch_id, amount, payment_method, payment_type, payment_date, collected_by, collected_by_name, notes)
+             VALUES (?, ?, ?, ?, 'collection', CURRENT_TIMESTAMP, ?, ?, ?)`,
+            [
+              id,
+              resolvedBranchId,
+              parseFloat(paymentAmount),
+              (paymentMethod || 'cash').toLowerCase(),
+              staff?.id || null,
+              staff?.name || 'Staff',
+              paymentNotes || 'Balance payment collected'
+            ]
+          );
+        }
+      }
+
+      await conn.commit();
+      return this.findById(id);
+    } catch (error) {
+      await conn.rollback();
+      throw error;
+    } finally {
+      conn.release();
+    }
   }
 
   async cancelSale(id, { reason, staff }) {

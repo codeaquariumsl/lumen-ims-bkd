@@ -1,4 +1,5 @@
 const db = require('../config/database');
+const SaleRepository = require('./SaleRepository');
 
 class ReportRepository {
   /**
@@ -64,7 +65,7 @@ class ReportRepository {
    * Item-wise sales report
    */
   async getItemWiseSalesReport(filters = {}) {
-    const { branchId, startDate, endDate, category, search } = filters;
+    const { branchId, startDate, endDate, category, paymentStatus, paymentMethod, search } = filters;
     const params = [];
 
     let query = `
@@ -100,6 +101,16 @@ class ReportRepository {
     if (endDate) {
       query += ' AND s.sale_date <= ?';
       params.push(endDate + ' 23:59:59');
+    }
+
+    if (paymentStatus && paymentStatus !== 'all') {
+      query += ' AND s.payment_status = ?';
+      params.push(paymentStatus);
+    }
+
+    if (paymentMethod && paymentMethod !== 'all') {
+      query += ' AND LOWER(s.payment_method) = ?';
+      params.push(paymentMethod.toLowerCase());
     }
 
     if (category && category !== 'all') {
@@ -576,7 +587,7 @@ class ReportRepository {
    * Daily sales profit trends for charts
    */
   async getSalesProfitDailyTrend(filters = {}) {
-    const { branchId, startDate, endDate, category } = filters;
+    const { branchId, startDate, endDate, category, paymentStatus, paymentMethod } = filters;
     const params = [];
 
     let query = `
@@ -615,6 +626,16 @@ class ReportRepository {
       params.push(endDate + ' 23:59:59');
     }
 
+    if (paymentStatus && paymentStatus !== 'all') {
+      query += ' AND s.payment_status = ?';
+      params.push(paymentStatus);
+    }
+
+    if (paymentMethod && paymentMethod !== 'all') {
+      query += ' AND LOWER(s.payment_method) = ?';
+      params.push(paymentMethod.toLowerCase());
+    }
+
     if (category && category !== 'all') {
       query += ` AND s.id IN (
         SELECT DISTINCT si2.sale_id 
@@ -628,6 +649,308 @@ class ReportRepository {
     query += `
       GROUP BY DATE(s.sale_date)
       ORDER BY date ASC
+    `;
+
+    const [rows] = await db.query(query, params);
+    return rows;
+  }
+
+  /**
+   * Collection-Based Profit Report (Payment collection transactions with proportional cost & profit)
+   * Filters by actual payment_date from sale_payments and scales item cost by (collected_amount / net_amount)
+   */
+  async getCollectionProfitReport(filters = {}) {
+    await SaleRepository.ensureSchemaReady();
+    const { branchId, startDate, endDate, category, paymentStatus, paymentMethod, search } = filters;
+    const params = [];
+
+    let query = `
+      SELECT 
+        sp.id as payment_id,
+        s.id as sale_id,
+        s.invoice_number,
+        s.sale_date,
+        sp.payment_date,
+        sp.payment_type,
+        sp.payment_method,
+        sp.notes as payment_notes,
+        s.total_amount as gross_amount,
+        s.discount_amount,
+        s.prescription_charges,
+        s.net_amount as invoice_net_amount,
+        sp.amount as collected_amount,
+        sp.amount as sales_amount,
+        s.advance_amount as paid_amount,
+        s.balance_amount,
+        s.payment_status,
+        s.status,
+        COALESCE(CONCAT(c.first_name, ' ', COALESCE(c.last_name, '')), 'Walk-in Customer') as customer_name,
+        COALESCE(c.phone, 'N/A') as customer_phone,
+        COALESCE(sp.collected_by_name, u.name, 'Staff') as staff_name,
+        COALESCE(items_calc.total_units, 0) as total_units,
+        COALESCE(items_calc.total_items, 0) as total_items,
+        COALESCE(items_calc.total_cost, 0) as invoice_total_cost,
+        CASE 
+          WHEN s.net_amount > 0 THEN (sp.amount / s.net_amount)
+          ELSE 0
+        END as collection_ratio,
+        ROUND(
+          COALESCE(items_calc.total_cost, 0) * (CASE WHEN s.net_amount > 0 THEN (sp.amount / s.net_amount) ELSE 0 END),
+          2
+        ) as total_cost,
+        ROUND(
+          sp.amount - (COALESCE(items_calc.total_cost, 0) * (CASE WHEN s.net_amount > 0 THEN (sp.amount / s.net_amount) ELSE 0 END)),
+          2
+        ) as gross_profit,
+        CASE 
+          WHEN sp.amount > 0 THEN ROUND(
+            ((sp.amount - (COALESCE(items_calc.total_cost, 0) * (CASE WHEN s.net_amount > 0 THEN (sp.amount / s.net_amount) ELSE 0 END))) / sp.amount) * 100,
+            2
+          )
+          ELSE 0
+        END as profit_margin_percentage,
+        items_calc.items_json
+      FROM sale_payments sp
+      JOIN sales s ON sp.sale_id = s.id
+      LEFT JOIN (
+        SELECT 
+          si.sale_id,
+          SUM(si.quantity) as total_units,
+          COUNT(si.id) as total_items,
+          SUM(si.quantity * COALESCE(p.cost_price, 0)) as total_cost,
+          JSON_ARRAYAGG(
+            JSON_OBJECT(
+              'product_id', p.id,
+              'product_code', p.code,
+              'product_name', p.name,
+              'category', p.category,
+              'quantity', si.quantity,
+              'unit_price', si.unit_price,
+              'cost_price', COALESCE(p.cost_price, 0),
+              'discount_amount', COALESCE(si.discount_amount, 0),
+              'line_total', si.line_total,
+              'item_cost', (si.quantity * COALESCE(p.cost_price, 0)),
+              'item_profit', (si.line_total - (si.quantity * COALESCE(p.cost_price, 0))),
+              'margin_percentage', CASE 
+                WHEN si.line_total > 0 THEN ROUND(((si.line_total - (si.quantity * COALESCE(p.cost_price, 0))) / si.line_total) * 100, 2)
+                ELSE 0
+              END
+            )
+          ) as items_json
+        FROM sale_items si
+        JOIN products p ON si.product_id = p.id
+        GROUP BY si.sale_id
+      ) items_calc ON s.id = items_calc.sale_id
+      LEFT JOIN customers c ON s.customer_id = c.id
+      LEFT JOIN users u ON s.staff_id = u.id
+      WHERE (s.status IS NULL OR s.status != 'cancelled')
+        AND sp.amount > 0
+    `;
+
+    if (branchId) {
+      query += ' AND sp.branch_id = ?';
+      params.push(branchId);
+    }
+
+    if (startDate) {
+      query += ' AND sp.payment_date >= ?';
+      params.push(startDate);
+    }
+
+    if (endDate) {
+      query += ' AND sp.payment_date <= ?';
+      params.push(endDate + ' 23:59:59');
+    }
+
+    if (paymentStatus && paymentStatus !== 'all') {
+      query += ' AND s.payment_status = ?';
+      params.push(paymentStatus);
+    }
+
+    if (paymentMethod && paymentMethod !== 'all') {
+      query += ' AND LOWER(sp.payment_method) = ?';
+      params.push(paymentMethod.toLowerCase());
+    }
+
+    if (category && category !== 'all') {
+      query += ` AND s.id IN (
+        SELECT DISTINCT si2.sale_id 
+        FROM sale_items si2 
+        JOIN products p2 ON si2.product_id = p2.id 
+        WHERE p2.category = ?
+      )`;
+      params.push(category);
+    }
+
+    if (search) {
+      const searchPattern = `%${search}%`;
+      query += ' AND (s.invoice_number LIKE ? OR c.first_name LIKE ? OR c.last_name LIKE ? OR c.phone LIKE ? OR sp.payment_method LIKE ? OR sp.collected_by_name LIKE ?)';
+      params.push(searchPattern, searchPattern, searchPattern, searchPattern, searchPattern, searchPattern);
+    }
+
+    query += ' ORDER BY sp.payment_date DESC, sp.id DESC';
+
+    const [rows] = await db.query(query, params);
+    return rows;
+  }
+
+  /**
+   * Daily collection profit trends for charts (grouped by actual payment_date)
+   */
+  async getCollectionProfitDailyTrend(filters = {}) {
+    await SaleRepository.ensureSchemaReady();
+    const { branchId, startDate, endDate, category, paymentStatus, paymentMethod } = filters;
+    const params = [];
+
+    let query = `
+      SELECT 
+        DATE(sp.payment_date) as date,
+        COUNT(sp.id) as invoices_count,
+        COALESCE(SUM(sp.amount), 0) as total_sales,
+        ROUND(
+          COALESCE(SUM(COALESCE(item_costs.total_cost, 0) * (CASE WHEN s.net_amount > 0 THEN (sp.amount / s.net_amount) ELSE 0 END)), 0),
+          2
+        ) as total_cost,
+        ROUND(
+          COALESCE(SUM(sp.amount) - SUM(COALESCE(item_costs.total_cost, 0) * (CASE WHEN s.net_amount > 0 THEN (sp.amount / s.net_amount) ELSE 0 END)), 0),
+          2
+        ) as gross_profit,
+        CASE 
+          WHEN SUM(sp.amount) > 0 THEN ROUND(
+            ((SUM(sp.amount) - SUM(COALESCE(item_costs.total_cost, 0) * (CASE WHEN s.net_amount > 0 THEN (sp.amount / s.net_amount) ELSE 0 END))) / SUM(sp.amount)) * 100,
+            2
+          )
+          ELSE 0
+        END as profit_margin
+      FROM sale_payments sp
+      JOIN sales s ON sp.sale_id = s.id
+      LEFT JOIN (
+        SELECT si.sale_id, SUM(si.quantity * COALESCE(p.cost_price, 0)) as total_cost
+        FROM sale_items si
+        JOIN products p ON si.product_id = p.id
+        GROUP BY si.sale_id
+      ) item_costs ON s.id = item_costs.sale_id
+      WHERE (s.status IS NULL OR s.status != 'cancelled')
+        AND sp.amount > 0
+    `;
+
+    if (branchId) {
+      query += ' AND sp.branch_id = ?';
+      params.push(branchId);
+    }
+
+    if (startDate) {
+      query += ' AND sp.payment_date >= ?';
+      params.push(startDate);
+    }
+
+    if (endDate) {
+      query += ' AND sp.payment_date <= ?';
+      params.push(endDate + ' 23:59:59');
+    }
+
+    if (paymentStatus && paymentStatus !== 'all') {
+      query += ' AND s.payment_status = ?';
+      params.push(paymentStatus);
+    }
+
+    if (paymentMethod && paymentMethod !== 'all') {
+      query += ' AND LOWER(sp.payment_method) = ?';
+      params.push(paymentMethod.toLowerCase());
+    }
+
+    if (category && category !== 'all') {
+      query += ` AND s.id IN (
+        SELECT DISTINCT si2.sale_id 
+        FROM sale_items si2 
+        JOIN products p2 ON si2.product_id = p2.id 
+        WHERE p2.category = ?
+      )`;
+      params.push(category);
+    }
+
+    query += `
+      GROUP BY DATE(sp.payment_date)
+      ORDER BY date ASC
+    `;
+
+    const [rows] = await db.query(query, params);
+    return rows;
+  }
+
+  /**
+   * Product-wise realized profit breakdown for Collection mode
+   * Scales each line item's revenue & cost by the fraction of its invoice collected in the selected period
+   */
+  async getCollectionItemWiseProfitReport(filters = {}) {
+    await SaleRepository.ensureSchemaReady();
+    const { branchId, startDate, endDate, category, paymentStatus, paymentMethod, search } = filters;
+    const params = [];
+
+    let subWhere = "WHERE (s2.status IS NULL OR s2.status != 'cancelled') AND sp.amount > 0";
+    if (branchId) {
+      subWhere += ' AND sp.branch_id = ?';
+      params.push(branchId);
+    }
+    if (startDate) {
+      subWhere += ' AND sp.payment_date >= ?';
+      params.push(startDate);
+    }
+    if (endDate) {
+      subWhere += ' AND sp.payment_date <= ?';
+      params.push(endDate + ' 23:59:59');
+    }
+    if (paymentStatus && paymentStatus !== 'all') {
+      subWhere += ' AND s2.payment_status = ?';
+      params.push(paymentStatus);
+    }
+    if (paymentMethod && paymentMethod !== 'all') {
+      subWhere += ' AND LOWER(sp.payment_method) = ?';
+      params.push(paymentMethod.toLowerCase());
+    }
+
+    let query = `
+      SELECT 
+        p.id as product_id,
+        p.code as product_code,
+        p.name as product_name,
+        p.category,
+        p.type,
+        COALESCE(p.cost_price, 0) as cost_price,
+        COALESCE(SUM(si.quantity), 0) as quantity_sold,
+        ROUND(COALESCE(SUM(si.quantity * (CASE WHEN s.net_amount > 0 THEN ps.collected_in_period / s.net_amount ELSE 0 END)), 0), 2) as realized_units,
+        COALESCE(AVG(si.unit_price), 0) as avg_unit_price,
+        ROUND(COALESCE(SUM(COALESCE(si.discount_amount, 0) * (CASE WHEN s.net_amount > 0 THEN ps.collected_in_period / s.net_amount ELSE 0 END)), 0), 2) as total_discount,
+        ROUND(COALESCE(SUM(si.line_total * (CASE WHEN s.net_amount > 0 THEN ps.collected_in_period / s.net_amount ELSE 0 END)), 0), 2) as total_revenue,
+        ROUND(COALESCE(SUM((si.quantity * COALESCE(p.cost_price, 0)) * (CASE WHEN s.net_amount > 0 THEN ps.collected_in_period / s.net_amount ELSE 0 END)), 0), 2) as total_cost,
+        ROUND(COALESCE(SUM((si.line_total - (si.quantity * COALESCE(p.cost_price, 0))) * (CASE WHEN s.net_amount > 0 THEN ps.collected_in_period / s.net_amount ELSE 0 END)), 0), 2) as gross_profit
+      FROM (
+        SELECT sp.sale_id, SUM(sp.amount) as collected_in_period
+        FROM sale_payments sp
+        JOIN sales s2 ON sp.sale_id = s2.id
+        ${subWhere}
+        GROUP BY sp.sale_id
+      ) ps
+      JOIN sales s ON ps.sale_id = s.id
+      JOIN sale_items si ON s.id = si.sale_id
+      JOIN products p ON si.product_id = p.id
+      WHERE 1=1
+    `;
+
+    if (category && category !== 'all') {
+      query += ' AND p.category = ?';
+      params.push(category);
+    }
+
+    if (search) {
+      const searchPattern = `%${search}%`;
+      query += ' AND (p.name LIKE ? OR p.code LIKE ? OR p.category LIKE ?)';
+      params.push(searchPattern, searchPattern, searchPattern);
+    }
+
+    query += `
+      GROUP BY p.id, p.code, p.name, p.category, p.type, p.cost_price
+      ORDER BY total_revenue DESC
     `;
 
     const [rows] = await db.query(query, params);
