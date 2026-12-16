@@ -21,6 +21,7 @@ class AnalyticsService {
     const monthlyMetrics = [];
     for (let i = 5; i >= 0; i--) {
       const d = new Date();
+      d.setDate(1);
       d.setMonth(d.getMonth() - i);
       monthlyMetrics.push({
         month: monthNames[d.getMonth()],
@@ -28,6 +29,8 @@ class AnalyticsService {
         yearNum: d.getFullYear(),
         revenue: 0,
         profit: 0,
+        collectionRevenue: 0,
+        collectionProfit: 0,
         customers: 0,
         prescriptions: 0
       });
@@ -40,6 +43,12 @@ class AnalyticsService {
       if (sale) {
         item.revenue = parseFloat(sale.revenue);
         item.profit = parseFloat(sale.profit);
+      }
+
+      const coll = (rawMonthly.collections || []).find(c => c.monthNum === item.monthNum && c.yearNum === item.yearNum);
+      if (coll) {
+        item.collectionRevenue = parseFloat(coll.collectionRevenue);
+        item.collectionProfit = parseFloat(coll.collectionProfit);
       }
 
       const cust = rawMonthly.customers.find(c => c.monthNum === item.monthNum && c.yearNum === item.yearNum);

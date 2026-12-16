@@ -1,4 +1,5 @@
 const db = require('../config/database');
+const SaleRepository = require('./SaleRepository');
 
 class AnalyticsRepository {
   async getDashboardSummary(branchId) {
@@ -108,18 +109,24 @@ class AnalyticsRepository {
     return rows;
   }
 
-  // NEW: Get detailed monthly metrics (last 6 months)
+  // NEW: Get detailed monthly metrics (last 6 months) - Sales & Collections
   async getMonthlyMetrics(branchId) {
+    await SaleRepository.ensureSchemaReady();
+
     const params = [];
     let query = `
       SELECT 
         MONTH(s.sale_date) as monthNum,
         YEAR(s.sale_date) as yearNum,
         COALESCE(SUM(s.net_amount), 0) as revenue,
-        COALESCE(SUM(si.quantity * (si.unit_price - p.cost_price)), 0) as profit
+        ROUND(COALESCE(SUM(s.net_amount - COALESCE(item_costs.total_cost, 0)), 0), 2) as profit
       FROM sales s
-      LEFT JOIN sale_items si ON s.id = si.sale_id
-      LEFT JOIN products p ON si.product_id = p.id
+      LEFT JOIN (
+        SELECT si.sale_id, SUM(si.quantity * COALESCE(p.cost_price, 0)) as total_cost
+        FROM sale_items si
+        JOIN products p ON si.product_id = p.id
+        GROUP BY si.sale_id
+      ) item_costs ON s.id = item_costs.sale_id
       WHERE s.sale_date >= DATE_SUB(CURDATE(), INTERVAL 6 MONTH)
         AND (s.status IS NULL OR s.status != 'cancelled')
     `;
@@ -129,6 +136,44 @@ class AnalyticsRepository {
     }
     query += ' GROUP BY YEAR(s.sale_date), MONTH(s.sale_date)';
     const [salesRows] = await db.query(query, params);
+
+    // Get monthly payment collection revenue & proportional realized profit
+    const collParams = [];
+    let collQuery = `
+      SELECT 
+        MONTH(sp.payment_date) as monthNum,
+        YEAR(sp.payment_date) as yearNum,
+        COALESCE(SUM(sp.amount), 0) as collectionRevenue,
+        ROUND(
+          COALESCE(
+            SUM(
+              sp.amount - (
+                COALESCE(item_costs.total_cost, 0) *
+                (CASE WHEN s.net_amount > 0 THEN (sp.amount / s.net_amount) ELSE 0 END)
+              )
+            ),
+            0
+          ),
+          2
+        ) as collectionProfit
+      FROM sale_payments sp
+      JOIN sales s ON sp.sale_id = s.id
+      LEFT JOIN (
+        SELECT si.sale_id, SUM(si.quantity * COALESCE(p.cost_price, 0)) as total_cost
+        FROM sale_items si
+        JOIN products p ON si.product_id = p.id
+        GROUP BY si.sale_id
+      ) item_costs ON s.id = item_costs.sale_id
+      WHERE sp.payment_date >= DATE_SUB(CURDATE(), INTERVAL 6 MONTH)
+        AND (s.status IS NULL OR s.status != 'cancelled')
+        AND sp.amount > 0
+    `;
+    if (branchId) {
+      collQuery += ' AND sp.branch_id = ?';
+      collParams.push(branchId);
+    }
+    collQuery += ' GROUP BY YEAR(sp.payment_date), MONTH(sp.payment_date)';
+    const [collectionRows] = await db.query(collQuery, collParams);
 
     // Get customer counts
     const custParams = [];
@@ -166,6 +211,7 @@ class AnalyticsRepository {
 
     return {
       sales: salesRows,
+      collections: collectionRows,
       customers: custRows,
       prescriptions: presRows
     };
